@@ -50,6 +50,10 @@ _NOOP_REGISTRAR: HostRegistrar = _NoopRegistrar()
 # MADV_POPULATE_WRITE was added in Linux 5.14 (value 23).
 _MADV_POPULATE_WRITE = getattr(mmap, "MADV_POPULATE_WRITE", 23)
 _MADV_HUGEPAGE = getattr(mmap, "MADV_HUGEPAGE", None)
+# MADV_COLLAPSE was added in Linux 6.1 (UAPI value 25). Python's mmap
+# module does not expose it as of 3.13; runtime support is best-effort and
+# EINVAL means the kernel/libc predates the advice.
+_MADV_COLLAPSE = getattr(mmap, "MADV_COLLAPSE", 25)
 _HUGEPAGE_SIZE = 2 << 20
 _MAP_FIXED = 0x10
 # Page-cache inserts are serialized per shm file, capping pre-faulting of one
@@ -82,6 +86,20 @@ def parse_use_thp(extra_config: dict[str, Any]) -> bool:
                 "cpu_memory_backend='thp' requires mmap.MADV_HUGEPAGE support"
             )
     return backend == "thp"
+
+
+def parse_use_thp_collapse(extra_config: dict[str, Any], use_thp: bool) -> bool:
+    """Return whether to collapse already-faulted pages into THPs."""
+    value = extra_config.get("cpu_thp_collapse", False)
+    if isinstance(value, str):
+        enabled = value.strip().lower() in ("1", "true", "yes")
+    else:
+        enabled = bool(value)
+    if enabled and not use_thp:
+        raise ValueError(
+            "cpu_thp_collapse=True requires cpu_memory_backend='thp'"
+        )
+    return enabled
 
 
 @functools.cache
@@ -253,6 +271,34 @@ def _libc_madvise() -> Callable[[int, int, int], int]:
     return madvise_fn
 
 
+def _collapse_thp(mmap_obj: mmap.mmap, offset: int, length: int) -> None:
+    """Best-effort promotion of present pages into 2 MiB pages."""
+    if length <= 0:
+        return
+    try:
+        mmap_obj.madvise(_MADV_COLLAPSE, offset, length)
+    except OSError as e:
+        if e.errno == errno.EINVAL:
+            logger.warning(
+                "MADV_COLLAPSE is not supported by this kernel; the CPU KV "
+                "offload region keeps its current THP coverage. Linux 6.1+ "
+                "is required for collapse."
+            )
+        else:
+            logger.warning(
+                "MADV_COLLAPSE failed for the CPU KV offload region; "
+                "continuing with the current THP coverage.",
+                exc_info=True,
+            )
+        return
+    logger.info(
+        "Collapsed pre-faulted CPU KV offload pages: range=[%d, %d) (%.2f GiB)",
+        offset,
+        offset + length,
+        length / (1 << 30),
+    )
+
+
 class SharedOffloadRegion:
     """Single mmap-backed memory region shared across all workers for a
     vLLM instance.  Workers coordinate via the filesystem: the first worker
@@ -299,6 +345,7 @@ class SharedOffloadRegion:
         populate: bool = True,
         mmap_path: str | None = None,
         use_thp: bool = False,
+        use_thp_collapse: bool = False,
         registrar: HostRegistrar | None = None,
     ) -> None:
         assert not private or (barrier is None and populate_shard is None)
@@ -312,7 +359,10 @@ class SharedOffloadRegion:
         self._row_stride = kv_bytes_per_chunk
         self.total_size_bytes = self.num_chunks * self._row_stride
         self.cpu_page_size = cpu_page_size
+        if use_thp_collapse and not use_thp:
+            raise ValueError("use_thp_collapse requires use_thp")
         self.use_thp = use_thp
+        self.use_thp_collapse = use_thp_collapse
         self._thp_range = (0, 0)
 
         self.mmap_path = mmap_path or os.path.join(
@@ -475,6 +525,15 @@ class SharedOffloadRegion:
             logger.debug(
                 "MADV_POPULATE_WRITE entire region: %.3f s", time.perf_counter() - _t0
             )
+        self._collapse_prefaulted_pages()
+
+    def _collapse_prefaulted_pages(self) -> None:
+        if not (self.use_thp and self.use_thp_collapse):
+            return
+        start, length = self._thp_range
+        if length <= 0 or self.mmap_obj is None:
+            return
+        _collapse_thp(self.mmap_obj, start, length)
 
     def _map_segments(self) -> None:
         """Replace the anonymous mapping with the segment files, back to back."""
