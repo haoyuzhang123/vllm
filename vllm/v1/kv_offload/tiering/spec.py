@@ -458,6 +458,7 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
                     num_segments=REGION_SEGMENTS,
                     populate=False,
                     use_thp=self.use_thp,
+                    use_thp_collapse=self.use_thp_collapse,
                 )
                 self._scheduler_mmap = scheduler_mmap
 
@@ -623,6 +624,7 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
             populate_shard=None if self.async_init else prefault_shard,
             populate=not self.async_init,
             use_thp=self.use_thp,
+            use_thp_collapse=self.use_thp_collapse,
             registrar=runtime,
         )
         try:
