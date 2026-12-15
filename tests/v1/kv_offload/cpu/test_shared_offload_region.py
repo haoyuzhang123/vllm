@@ -55,6 +55,7 @@ def _make_region(
     populate: bool = True,
     mmap_path: str | None = None,
     use_thp: bool = False,
+    use_thp_collapse: bool = False,
 ) -> SharedOffloadRegion:
     assert cpu_page_size % PAGE_SIZE == 0
     return SharedOffloadRegion(
@@ -68,6 +69,7 @@ def _make_region(
         populate=populate,
         mmap_path=mmap_path,
         use_thp=use_thp,
+        use_thp_collapse=use_thp_collapse,
     )
 
 
@@ -1859,3 +1861,83 @@ def test_region_does_not_request_thp_by_default(iid, monkeypatch):
 
     with _region(iid) as region:
         assert not region.use_thp
+
+def test_parse_use_thp_collapse():
+    assert region_module.parse_use_thp_collapse({}, use_thp=False) is False
+    assert region_module.parse_use_thp_collapse({}, use_thp=True) is False
+    assert (
+        region_module.parse_use_thp_collapse(
+            {"cpu_thp_collapse": True}, use_thp=True
+        )
+        is True
+    )
+    assert (
+        region_module.parse_use_thp_collapse(
+            {"cpu_thp_collapse": "true"}, use_thp=True
+        )
+        is True
+    )
+    assert (
+        region_module.parse_use_thp_collapse(
+            {"cpu_thp_collapse": "false"}, use_thp=True
+        )
+        is False
+    )
+
+
+def test_parse_use_thp_collapse_requires_thp():
+    with pytest.raises(ValueError, match="cpu_thp_collapse"):
+        region_module.parse_use_thp_collapse(
+            {"cpu_thp_collapse": True}, use_thp=False
+        )
+
+
+def test_region_rejects_collapse_without_thp(iid):
+    with pytest.raises(ValueError, match="use_thp_collapse"):
+        _make_region(iid, use_thp_collapse=True)
+
+
+def test_collapse_thp_ignores_unsupported_kernel():
+    class FakeMmap:
+        def madvise(self, advice, offset, length):
+            raise OSError(errno.EINVAL, "unsupported")
+
+    # Must be best-effort: an old kernel/libc cannot fail region creation.
+    region_module._collapse_thp(FakeMmap(), 0, region_module._HUGEPAGE_SIZE)
+
+
+def test_region_requests_collapse_when_enabled(iid, monkeypatch):
+    calls = []
+
+    monkeypatch.setattr(
+        region_module,
+        "_enable_thp",
+        lambda mmap_obj, total_size: (0, total_size),
+    )
+    monkeypatch.setattr(
+        region_module,
+        "_collapse_thp",
+        lambda mmap_obj, start, length: calls.append((start, length)),
+    )
+
+    with _region(iid, use_thp=True, use_thp_collapse=True) as region:
+        assert region.use_thp
+        assert region.use_thp_collapse
+
+    assert calls == [(0, region.total_size_bytes)]
+
+
+def test_region_skips_collapse_by_default(iid, monkeypatch):
+    monkeypatch.setattr(
+        region_module,
+        "_enable_thp",
+        lambda mmap_obj, total_size: (0, total_size),
+    )
+    monkeypatch.setattr(
+        region_module,
+        "_collapse_thp",
+        MagicMock(side_effect=AssertionError("collapse must stay opt-in")),
+    )
+
+    with _region(iid, use_thp=True) as region:
+        assert not region.use_thp_collapse
