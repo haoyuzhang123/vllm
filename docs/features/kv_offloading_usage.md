@@ -169,6 +169,7 @@ Files are named by block content hash, so blocks written by an earlier run or by
 | `spec_name` | no | `CPUOffloadingSpec` | both | Set to `TieringOffloadingSpec` for multi-tier, or `FSOffloadingSpec` for direct storage. |
 | `cpu_bytes_to_use` | yes | — | both | Total bytes of host memory reserved for the CPU tier across all workers (not per-worker). Not used by `FSOffloadingSpec`. |
 | `cpu_memory_backend` | no | `default` | both | Host-memory backend for the shared CPU region. `default`/`shm` use ordinary 4 KiB pages; `thp` requests Linux transparent huge pages with `MADV_HUGEPAGE`. See [Transparent huge pages for `OffloadingConnector`](#transparent-huge-pages-for-offloadingconnector). |
+| `cpu_thp_collapse` | no | `false` | both | With `cpu_memory_backend: "thp"`, call `MADV_COLLAPSE` after pre-faulting to promote already-resident pages. Linux 6.1+. See [Transparent huge pages for `OffloadingConnector`](#transparent-huge-pages-for-offloadingconnector). |
 | `fs_index_size` | no | `100000` | direct storage | Number of known file keys `FSOffloadingSpec` remembers in memory. |
 | `root_dir` | yes | — | direct storage | Directory holding the block files for `FSOffloadingSpec`. |
 | `fs_backend` | no | `gds` | direct storage | Worker backend for `FSOffloadingSpec`. The only built-in backend is `gds`. |
@@ -724,8 +725,9 @@ transparent huge pages for that mapping:
 The opt-in path calls `madvise(MADV_HUGEPAGE)` on the 2 MiB-aligned interior of
 the mapping and clears an inherited `PR_SET_THP_DISABLE` before pre-faulting.
 It does not reserve a HugeTLB pool. This is Linux-only and works with the
-kernel's shmem THP mode `advise` or `always`; with `never`, the mapping stays on
-ordinary pages. Verify
+kernel's shmem THP mode `advise` or `always`; with `never`, `MADV_HUGEPAGE`
+alone leaves the mapping on ordinary pages (set `cpu_thp_collapse` to also
+promote pages that are already resident). Verify
 the result in `/proc/<pid>/smaps` with a non-zero `ShmemPmdMapped` and
 `THPeligible: 1`.
 
@@ -735,6 +737,17 @@ memory fragmentation, and workload: large shared mappings can show faster
 pre-faulting and host-to-device copies, while end-to-end TTFT can be dominated
 by queueing and is not guaranteed to improve. `default` and `shm` keep the
 existing 4 KiB behavior.
+
+With `cpu_thp_collapse: true`, the region additionally calls
+`madvise(MADV_COLLAPSE)` after the synchronous pre-fault. Unlike
+`MADV_HUGEPAGE`, collapse acts on pages that are already resident, so it can
+promote pages that were faulted before the THP request. Kernel documentation
+states that `MADV_COLLAPSE` ignores the sysfs THP mode, so it can also promote
+present pages when `shmem_enabled` is `never` on kernels that support shmem
+collapse. The call is best-effort: Linux 6.1+ is required, `EINVAL` is logged
+and initialization continues with the current coverage. Only the full
+synchronous pre-fault is covered; `async_init` and sharded `populate_shard`
+population are not.
 
 ## Explicit pool sizing for `SimpleCPUOffloadConnector`
 
